@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+# Build the Claude Code image (cached after the first run) and start Claude in
+# a container. Only these host paths are visible inside the container:
+#   $PWD        -> same path inside the container  (read/write)
+#   ~/.sandboxed-claude/home
+#               -> /home/node/.claude              (read/write: login,
+#                                                   settings, history)
+#   ~/.sandboxed-claude/tmp/<session>
+#               -> /tmp; A new one per session; removed at exit if empty,
+#                  otherwise kept for you to clean up (rm -rf
+#                  ~/.sandboxed-claude/tmp/*).
+# Any arguments are passed to claude, e.g. `claude.sh --version` or
+# `claude.sh -c`. Directories listed in ~/.sandboxed-claude/deny (and their
+# parents and children) are refused.
+#
+# direnv: if the current directory's .envrc is allowed by direnv on your Mac
+# (`direnv allow`), claude runs with it loaded (`direnv exec` inside the
+# container), so claude and every command it runs get that environment. If it
+# isn't allowed, or has changed since you allowed it, it is not loaded and a
+# warning says why.
+set -euo pipefail
+
+CLAUDE_CODE_VERSION="2.1.346"   # bump by hand; check with: npm view @anthropic-ai/claude-code dist-tags
+IMAGE="claude-sandbox:${CLAUDE_CODE_VERSION}"
+
+CLAUDE_DIR="${HOME}/.sandboxed-claude"   # fixed, so the script works when run through a symlink
+DENY_FILE="${CLAUDE_DIR}/deny"
+CLAUDE_HOME="${CLAUDE_DIR}/home"
+TMP_BASE="${CLAUDE_DIR}/tmp"
+PROJECT_DIR="$(pwd -P)"
+
+die() { echo "claude.sh: $*" >&2; exit 1; }
+
+# The directory this script really lives in (next to the Dockerfile), following
+# any chain of symlinks. Plain `readlink` because older macOS lacks `readlink -f`.
+script_dir() {
+  local src="${BASH_SOURCE[0]}" dir
+  while [ -L "$src" ]; do
+    dir="$(CDPATH= cd -P -- "$(dirname -- "$src")" && pwd)"
+    src="$(readlink -- "$src")"
+    case "$src" in /*) ;; *) src="${dir}/${src}" ;; esac   # relative targets are relative to the link
+  done
+  CDPATH= cd -P -- "$(dirname -- "$src")" && pwd
+}
+SCRIPT_DIR="$(script_dir)"
+[ -f "${SCRIPT_DIR}/Dockerfile" ] || die "no Dockerfile next to this script in ${SCRIPT_DIR}."
+
+# Resolve symlinks where the path exists, strip trailing slashes, and lowercase
+# (macOS file systems are case-insensitive by default).
+canon() {
+  local p="$1"
+  if [ -d "$p" ]; then p="$(cd "$p" && pwd -P)"; fi
+  while [ "${#p}" -gt 1 ] && [ "${p%/}" != "$p" ]; do p="${p%/}"; done
+  printf '%s' "$p" | tr '[:upper:]' '[:lower:]'
+}
+
+# True if $1 is $2 or a directory above $2.
+contains() {
+  [ "$1" = "/" ] || [ "$1" = "$2" ] || [ "${2#"$1"/}" != "$2" ]
+}
+
+check_denied() {
+  local project entry denied
+  project="$(canon "$PROJECT_DIR")"
+  [ -r "$DENY_FILE" ] || die "deny list ${DENY_FILE} is missing or unreadable; refusing to run."
+
+  # Built in, whatever the deny list says.
+  for denied in "/" "$HOME"; do
+    [ "$project" = "$(canon "$denied")" ] && die "refusing to mount ${PROJECT_DIR}."
+  done
+
+  while IFS= read -r entry || [ -n "$entry" ]; do
+    entry="${entry%%#*}"                                  # strip comments
+    entry="$(printf '%s' "$entry" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    [ -z "$entry" ] && continue
+    case "$entry" in
+      "~")   entry="$HOME" ;;
+      "~/"*) entry="${HOME}/${entry#\~/}" ;;
+      /*)    ;;
+      *)     die "deny list entry '${entry}' is not an absolute path; fix ${DENY_FILE}." ;;
+    esac
+    denied="$(canon "$entry")"
+    if contains "$project" "$denied" || contains "$denied" "$project"; then
+      die "${PROJECT_DIR} is, contains, or is inside denied directory ${entry} (${DENY_FILE})."
+    fi
+  done < "$DENY_FILE"
+}
+
+check_denied
+mkdir -p "$CLAUDE_HOME" "$TMP_BASE"
+
+# A fresh shared temp directory for this session, named after the time and project.
+SESSION_TMP="$(mktemp -d "${TMP_BASE}/$(date +%Y%m%d-%H%M%S)-$(basename "$PROJECT_DIR" | tr -c 'A-Za-z0-9._\n-' '_')-XXXX")"
+SESSION_TMP="$(cd "$SESSION_TMP" && pwd -P)"
+
+# --mount is comma-separated; refuse paths it would misparse.
+case "${PROJECT_DIR}${CLAUDE_HOME}${SESSION_TMP}" in
+  *,*) die "paths containing a comma can't be mounted safely: ${PROJECT_DIR}" ;;
+esac
+
+podman build --quiet \
+  --build-arg "CLAUDE_CODE_VERSION=${CLAUDE_CODE_VERSION}" \
+  -t "$IMAGE" "$SCRIPT_DIR" >/dev/null
+
+TTY_FLAGS=(-i)
+[ -t 0 ] && [ -t 1 ] && TTY_FLAGS=(-it)
+
+envrc_warning() {
+  cat >&2 <<EOF
+
+  WARNING: ${PROJECT_DIR}/.envrc will NOT be loaded: $1
+           Claude and the commands it runs won't see the variables it sets
+           (AWS_PROFILE, TF_VAR_*, PATH changes, ...).
+           To load it, review it, run \`direnv allow\` here on your Mac, and start claude.sh again.
+
+EOF
+}
+
+# Sets CMD: plain claude, or claude under `direnv exec` if your Mac's direnv allows this .envrc.
+CMD=(claude)
+ENVRC_SHA=""
+choose_command() {
+  local envrc="${PROJECT_DIR}/.envrc" status allowed found
+  if [ ! -f "$envrc" ]; then
+    # direnv would also pick up a .envrc from a parent directory, but parents aren't mounted.
+    if command -v direnv >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+      found="$(cd "$PROJECT_DIR" && direnv status --json 2>/dev/null | jq -r '.state.foundRC.path // empty')" || found=""
+      [ -n "$found" ] && echo "claude.sh: note: ${found} (in a parent directory) is not mounted and will not be loaded." >&2
+    fi
+    return 0
+  fi
+
+  command -v direnv >/dev/null 2>&1 || { envrc_warning "direnv is not installed on your Mac, so it can't confirm you allowed it."; return 0; }
+  command -v jq     >/dev/null 2>&1 || { envrc_warning "jq is not installed on your Mac, so the allow status can't be read."; return 0; }
+
+  status="$(cd "$PROJECT_DIR" && direnv status --json 2>/dev/null)" || { envrc_warning "\`direnv status\` failed."; return 0; }
+  found="$(printf '%s' "$status" | jq -r '.state.foundRC.path // empty')"
+  allowed="$(printf '%s' "$status" | jq -r '.state.foundRC.allowed // empty')"
+
+  if [ "$found" != "$envrc" ]; then
+    envrc_warning "direnv on your Mac reports a different file (${found:-none})."
+    return 0
+  fi
+  case "$allowed" in
+    0) ;;
+    1) envrc_warning "it is not allowed on your Mac (never allowed, or changed since you allowed it)."; return 0 ;;
+    2) envrc_warning "it is denied on your Mac (\`direnv deny\`)."; return 0 ;;
+    *) envrc_warning "unrecognised direnv status '${allowed}'."; return 0 ;;
+  esac
+
+  # Allowed. Record its hash now; the container re-checks it before loading, so the
+  # file that runs is exactly the one your Mac's direnv approved.
+  ENVRC_SHA="$(shasum -a 256 "$envrc" | awk '{print $1}')"
+  echo "claude.sh: loading ${envrc} (allowed by direnv on your Mac)." >&2
+  CMD=(sh -c '
+    echo "${ENVRC_SHA}  .envrc" | sha256sum -c --quiet - >/dev/null 2>&1 \
+      || { echo "claude.sh: .envrc changed after the allow check; not starting." >&2; exit 1; }
+    direnv allow . && exec direnv exec . claude "$@"' sh)
+}
+choose_command
+
+echo "claude.sh: shared temp dir: ${SESSION_TMP}  (/tmp in the container)" >&2
+
+set +e
+podman run --rm "${TTY_FLAGS[@]}" \
+  --userns=keep-id:uid=1000,gid=1000 \
+  --cap-drop=ALL \
+  --security-opt no-new-privileges \
+  -e CLAUDE_CONFIG_DIR=/home/node/.claude \
+  -e TERM="${TERM:-xterm-256color}" \
+  -e COLORTERM -e COLORFGBG -e TERM_PROGRAM -e TERM_PROGRAM_VERSION \
+  -e LANG=C.UTF-8 \
+  -e ENVRC_SHA="$ENVRC_SHA" \
+  --mount "type=bind,src=${PROJECT_DIR},dst=${PROJECT_DIR}" \
+  --mount "type=bind,src=${CLAUDE_HOME},dst=/home/node/.claude" \
+  --mount "type=bind,src=${SESSION_TMP},dst=/tmp" \
+  -w "$PROJECT_DIR" \
+  "$IMAGE" "${CMD[@]}" "$@"
+status=$?
+
+# Remove the temp dir if the session left nothing in it; otherwise say where it is.
+if rmdir "$SESSION_TMP" 2>/dev/null; then :; else
+  echo "claude.sh: kept shared temp dir: ${SESSION_TMP}" >&2
+fi
+exit "$status"
