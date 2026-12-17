@@ -6,8 +6,9 @@
 #               -> /home/node/.claude              (read/write: login,
 #                                                   settings, history)
 #   ~/.sandboxed-claude/tmp/<session>
-#               -> /tmp; A new one per session; removed at exit if empty,
-#                  otherwise kept for you to clean up (rm -rf
+#               -> /tmp; A new one per session; removed at exit if it holds
+#                  no files (empty subdirectories don't count), otherwise
+#                  kept for you to clean up (rm -rf
 #                  ~/.sandboxed-claude/tmp/*).
 # Any arguments are passed to claude, e.g. `sandboxed-claude --version` or
 # `sandboxed-claude -c`. Directories listed in ~/.sandboxed-claude/deny (and
@@ -217,9 +218,13 @@ podman run --rm "${TTY_FLAGS[@]}" \
   "$IMAGE" "${CMD[@]}" "$@"
 status=$?
 
-# Remove the temp dir if the session left nothing in it; otherwise say where
-# it is.
-if rmdir "$SESSION_TMP" 2>/dev/null; then :; else
+# Remove the temp dir if the session left no files in it (empty
+# subdirectories don't count); otherwise say where it is. If find can't read
+# part of the tree, keep it rather than risk deleting files it couldn't see.
+leftover="$(find "$SESSION_TMP" ! -type d -print -quit 2>/dev/null)"
+if [ $? -eq 0 ] && [ -z "$leftover" ] && rm -rf "$SESSION_TMP" 2>/dev/null; then
+  :
+else
   echo "sandboxed-claude: kept shared temp dir: ${SESSION_TMP}" >&2
 fi
 exit "$status"

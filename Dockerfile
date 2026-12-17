@@ -8,7 +8,7 @@ FROM node:24-bookworm-slim
 # rebuilds from there.
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl direnv dnsutils git rsync unzip \
+ && apt-get install -y --no-install-recommends ca-certificates curl direnv dnsutils gh git jq rsync unzip \
  && rm -rf /var/lib/apt/lists/*
 
 # OpenTofu (checksum checked against the release's SHA256SUMS)
