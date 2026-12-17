@@ -9,19 +9,27 @@
 #               -> /tmp; A new one per session; removed at exit if empty,
 #                  otherwise kept for you to clean up (rm -rf
 #                  ~/.sandboxed-claude/tmp/*).
-# Any arguments are passed to claude, e.g. `claude.sh --version` or
-# `claude.sh -c`. Directories listed in ~/.sandboxed-claude/deny (and their
-# parents and children) are refused.
+# Any arguments are passed to claude, e.g. `sandboxed-claude --version` or
+# `sandboxed-claude -c`. Directories listed in ~/.sandboxed-claude/deny (and
+# their parents and children) are refused.
 #
 # direnv: if the current directory's .envrc is allowed by direnv on your Mac
 # (`direnv allow`), claude runs with it loaded (`direnv exec` inside the
 # container), so claude and every command it runs get that environment. If it
 # isn't allowed, or has changed since you allowed it, it is not loaded and a
 # warning says why.
+#
+# Tool versions: set these in the environment to pin one; unset or "latest"
+# means the newest release, looked up at each start (so a new release builds a
+# new image):
+#   CLAUDE_CODE_VERSION  e.g. 2.1.346  (npm view @anthropic-ai/claude-code dist-tags)
+#   OPENTOFU_VERSION     e.g. 1.13.11  (https://github.com/opentofu/opentofu/releases)
+#   AWSCLI_VERSION       e.g. 2.43.7   (https://github.com/aws/aws-cli/tags, 2.x)
 set -euo pipefail
 
-CLAUDE_CODE_VERSION="2.1.346"   # bump by hand; check with: npm view @anthropic-ai/claude-code dist-tags
-IMAGE="claude-sandbox:${CLAUDE_CODE_VERSION}"
+CLAUDE_CODE_VERSION="${CLAUDE_CODE_VERSION:-latest}"
+OPENTOFU_VERSION="${OPENTOFU_VERSION:-latest}"
+AWSCLI_VERSION="${AWSCLI_VERSION:-latest}"
 
 CLAUDE_DIR="${HOME}/.sandboxed-claude"   # fixed, so the script works when run through a symlink
 DENY_FILE="${CLAUDE_DIR}/deny"
@@ -29,10 +37,11 @@ CLAUDE_HOME="${CLAUDE_DIR}/home"
 TMP_BASE="${CLAUDE_DIR}/tmp"
 PROJECT_DIR="$(pwd -P)"
 
-die() { echo "claude.sh: $*" >&2; exit 1; }
+die() { echo "sandboxed-claude: $*" >&2; exit 1; }
 
-# The directory this script really lives in (next to the Dockerfile), following
-# any chain of symlinks. Plain `readlink` because older macOS lacks `readlink -f`.
+# The directory this script really lives in (next to the Dockerfile),
+# following any chain of symlinks. Plain `readlink` because older macOS lacks
+# `readlink -f`.
 script_dir() {
   local src="${BASH_SOURCE[0]}" dir
   while [ -L "$src" ]; do
@@ -45,8 +54,8 @@ script_dir() {
 SCRIPT_DIR="$(script_dir)"
 [ -f "${SCRIPT_DIR}/Dockerfile" ] || die "no Dockerfile next to this script in ${SCRIPT_DIR}."
 
-# Resolve symlinks where the path exists, strip trailing slashes, and lowercase
-# (macOS file systems are case-insensitive by default).
+# Resolve symlinks where the path exists, strip trailing slashes, and
+# lowercase (macOS file systems are case-insensitive by default).
 canon() {
   local p="$1"
   if [ -d "$p" ]; then p="$(cd "$p" && pwd -P)"; fi
@@ -89,7 +98,8 @@ check_denied() {
 check_denied
 mkdir -p "$CLAUDE_HOME" "$TMP_BASE"
 
-# A fresh shared temp directory for this session, named after the time and project.
+# A fresh shared temp directory for this session, named after the time and
+# project.
 SESSION_TMP="$(mktemp -d "${TMP_BASE}/$(date +%Y%m%d-%H%M%S)-$(basename "$PROJECT_DIR" | tr -c 'A-Za-z0-9._\n-' '_')-XXXX")"
 SESSION_TMP="$(cd "$SESSION_TMP" && pwd -P)"
 
@@ -98,8 +108,38 @@ case "${PROJECT_DIR}${CLAUDE_HOME}${SESSION_TMP}" in
   *,*) die "paths containing a comma can't be mounted safely: ${PROJECT_DIR}" ;;
 esac
 
+# Turn "latest" into a concrete version number, so the image tag says what is
+# in it and a new release gets a fresh build instead of a stale cached layer.
+latest_claude_code() {
+  curl -fsS https://registry.npmjs.org/-/package/@anthropic-ai/claude-code/dist-tags \
+    | sed -n 's/.*"latest":"\([^"]*\)".*/\1/p'
+}
+latest_opentofu() {
+  curl -fsSI https://github.com/opentofu/opentofu/releases/latest \
+    | tr -d '\r' | sed -n 's#^[Ll]ocation:.*/tag/v\(.*\)$#\1#p'
+}
+latest_awscli() {
+  git ls-remote --tags --refs https://github.com/aws/aws-cli 'refs/tags/2.*' \
+    | sed -n 's#.*refs/tags/\(2\.[0-9]*\.[0-9]*\)$#\1#p' \
+    | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1
+}
+resolve_version() {   # resolve_version VAR lookup_function
+  local var="$1" v
+  [ "${!var}" = "latest" ] || return 0
+  v="$("$2" 2>/dev/null)" || v=""
+  [ -n "$v" ] || die "couldn't look up the latest ${var}; set ${var} to a version to skip the lookup."
+  printf -v "$var" '%s' "$v"
+}
+resolve_version CLAUDE_CODE_VERSION latest_claude_code
+resolve_version OPENTOFU_VERSION    latest_opentofu
+resolve_version AWSCLI_VERSION      latest_awscli
+
+IMAGE="claude-sandbox:${CLAUDE_CODE_VERSION}-tofu${OPENTOFU_VERSION}-aws${AWSCLI_VERSION}"
+
 podman build --quiet \
   --build-arg "CLAUDE_CODE_VERSION=${CLAUDE_CODE_VERSION}" \
+  --build-arg "OPENTOFU_VERSION=${OPENTOFU_VERSION}" \
+  --build-arg "AWSCLI_VERSION=${AWSCLI_VERSION}" \
   -t "$IMAGE" "$SCRIPT_DIR" >/dev/null
 
 TTY_FLAGS=(-i)
@@ -111,12 +151,13 @@ envrc_warning() {
   WARNING: ${PROJECT_DIR}/.envrc will NOT be loaded: $1
            Claude and the commands it runs won't see the variables it sets
            (AWS_PROFILE, TF_VAR_*, PATH changes, ...).
-           To load it, review it, run \`direnv allow\` here on your Mac, and start claude.sh again.
+           To load it, review it, run \`direnv allow\` here on your Mac, and start sandboxed-claude again.
 
 EOF
 }
 
-# Sets CMD: plain claude, or claude under `direnv exec` if your Mac's direnv allows this .envrc.
+# Sets CMD: plain claude, or claude under `direnv exec` if your Mac's direnv
+# allows this .envrc.
 CMD=(claude)
 ENVRC_SHA=""
 choose_command() {
@@ -125,7 +166,7 @@ choose_command() {
     # direnv would also pick up a .envrc from a parent directory, but parents aren't mounted.
     if command -v direnv >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
       found="$(cd "$PROJECT_DIR" && direnv status --json 2>/dev/null | jq -r '.state.foundRC.path // empty')" || found=""
-      [ -n "$found" ] && echo "claude.sh: note: ${found} (in a parent directory) is not mounted and will not be loaded." >&2
+      [ -n "$found" ] && echo "sandboxed-claude: note: ${found} (in a parent directory) is not mounted and will not be loaded." >&2
     fi
     return 0
   fi
@@ -148,18 +189,16 @@ choose_command() {
     *) envrc_warning "unrecognised direnv status '${allowed}'."; return 0 ;;
   esac
 
-  # Allowed. Record its hash now; the container re-checks it before loading, so the
-  # file that runs is exactly the one your Mac's direnv approved.
+  # Allowed. Record its hash now; the container re-checks it before loading,
+  # so the file that runs is exactly the one your Mac's direnv approved.
   ENVRC_SHA="$(shasum -a 256 "$envrc" | awk '{print $1}')"
-  echo "claude.sh: loading ${envrc} (allowed by direnv on your Mac)." >&2
+  echo "sandboxed-claude: loading ${envrc} (allowed by direnv on your Mac)." >&2
   CMD=(sh -c '
     echo "${ENVRC_SHA}  .envrc" | sha256sum -c --quiet - >/dev/null 2>&1 \
-      || { echo "claude.sh: .envrc changed after the allow check; not starting." >&2; exit 1; }
+      || { echo "sandboxed-claude: .envrc changed after the allow check; not starting." >&2; exit 1; }
     direnv allow . && exec direnv exec . claude "$@"' sh)
 }
 choose_command
-
-echo "claude.sh: shared temp dir: ${SESSION_TMP}  (/tmp in the container)" >&2
 
 set +e
 podman run --rm "${TTY_FLAGS[@]}" \
@@ -178,8 +217,9 @@ podman run --rm "${TTY_FLAGS[@]}" \
   "$IMAGE" "${CMD[@]}" "$@"
 status=$?
 
-# Remove the temp dir if the session left nothing in it; otherwise say where it is.
+# Remove the temp dir if the session left nothing in it; otherwise say where
+# it is.
 if rmdir "$SESSION_TMP" 2>/dev/null; then :; else
-  echo "claude.sh: kept shared temp dir: ${SESSION_TMP}" >&2
+  echo "sandboxed-claude: kept shared temp dir: ${SESSION_TMP}" >&2
 fi
 exit "$status"
